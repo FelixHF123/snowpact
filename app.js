@@ -11,7 +11,7 @@ const IMPACT_END_MS = 150;  // an impact ends once force stays under WARN_G this
 const CHART_SECONDS = 10;   // how much history the chart shows
 const STALE_MS = 3000;      // warn if no data arrives for this long
 const BAUD_RATE = 115200;   // must match Serial.begin() in the Arduino code
-const APP_VERSION = "6";    // shown at the bottom of the page, so you can tell when Vercel has updated
+const APP_VERSION = "7";    // shown at the bottom of the page, so you can tell when Vercel has updated
 
 // Bluetooth: "Nordic UART" service, the same UUIDs used in snowpact_ble.ino
 const BLE_SERVICE = "6e400001-b5a3-f393-e0a9-e50e24dcca9e";
@@ -50,14 +50,22 @@ const hasSerial = "serial" in navigator;
 const hasBluetooth = "bluetooth" in navigator;
 if (!hasSerial) el.btnUsb.disabled = true;
 if (!hasBluetooth) el.btnBle.disabled = true;
+// iPhones and iPads (including iPads that say they're a Mac)
+const isApple = /iPhone|iPad|iPod/.test(navigator.userAgent) ||
+    (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
 if (!hasSerial || !hasBluetooth) {
     el.browserNote.hidden = false;
-    el.browserNote.textContent = (!hasSerial && !hasBluetooth)
-        ? "This browser can't connect to the sensor. Use Chrome or Edge on a computer, or Chrome on Android."
-        : !hasSerial
-            ? "USB doesn't work in this browser. Use Chrome or Edge."
-            : "Bluetooth doesn't work in this browser. Use Chrome or Edge.";
+    el.browserNote.textContent = (isApple && !hasBluetooth)
+        ? "Safari and Chrome on iPhone can't connect to Bluetooth devices. " +
+          "Get the free Bluefy app from the App Store and open this page in it."
+        : (!hasSerial && !hasBluetooth)
+            ? "This browser can't connect to the sensor. Use Chrome or Edge on a computer, or Chrome on Android."
+            : !hasSerial
+                ? (hasBluetooth ? "Connect with Bluetooth. USB only works on a computer." :
+                   "USB doesn't work in this browser. Use Chrome or Edge.")
+                : "Bluetooth doesn't work in this browser. Use Chrome or Edge.";
 }
+
 
 // ---------- Reading the sensor's text ----------
 // The Arduino prints lines like:  "0.05  -0.10  0.98  total: 0.99"
@@ -215,7 +223,7 @@ function renderStatus() {
         if (activeAlert.level === "danger") {
             setStatus("danger", "Stop skiing",
                 `${activeAlert.peak} g hit${lasting(activeAlert)} at ${when}. High chance of concussion. ` +
-                "Tell someone and get checked before you ride again.");
+                "Tell someone and get checked before you ski again.");
         } else {
             setStatus("warn", "Hard impact",
                 `${activeAlert.peak} g hit${lasting(activeAlert)} at ${when}. Could cause a concussion. ` +
