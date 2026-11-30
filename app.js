@@ -11,11 +11,12 @@ const IMPACT_END_MS = 150;  // an impact ends once force stays under WARN_G this
 const CHART_SECONDS = 10;   // how much history the chart shows
 const STALE_MS = 3000;      // warn if no data arrives for this long
 const BAUD_RATE = 115200;   // must match Serial.begin() in the Arduino code
-const APP_VERSION = "7";    // shown at the bottom of the page, so you can tell when Vercel has updated
+const APP_VERSION = "9";    // shown at the bottom of the page, so you can tell when Vercel has updated
 
 // Bluetooth: "Nordic UART" service, the same UUIDs used in snowpact_ble.ino
 const BLE_SERVICE = "6e400001-b5a3-f393-e0a9-e50e24dcca9e";
 const BLE_TX_CHAR = "6e400003-b5a3-f393-e0a9-e50e24dcca9e";
+const BLE_RX_CHAR = "6e400002-b5a3-f393-e0a9-e50e24dcca9e";   // we write "sync" here
 
 // ---------- Page elements ----------
 const $ = (id) => document.getElementById(id);
@@ -43,6 +44,9 @@ let lastDataTime = 0;
 let currentImpact = null;   // { start, peak, lastAbove } while an impact is happening
 let activeAlert = null;     // the impact shown in the status card until dismissed
 let impacts = loadImpacts();
+// The helmet numbers every impact it saves. This is the highest number this
+// page has already seen, so saved impacts aren't added twice.
+let lastSeenId = loadLastSeenId();
 let needsRedraw = true;
 
 // ---------- Browser support ----------
@@ -86,6 +90,24 @@ function handleText(chunk) {
 
 function handleLine(line) {
     const nums = line.match(/-?\d+(?:\.\d+)?/g);
+
+    // Messages about impacts the helmet saved:
+    //   "impact: 12"              the helmet just saved impact number 12 (we saw it live)
+    //   "log: 13"                 the next number the helmet will use
+    //   "saved: 12 120.5 8.2 300" a saved impact: number, peak g, length ms, seconds ago (-1 = unknown)
+    if (line.startsWith("impact:") && nums && nums.length === 1) {
+        markSeen(parseInt(nums[0], 10));
+        return;
+    }
+    if (line.startsWith("log:") && nums && nums.length === 1) {
+        // If the helmet's count is lower than ours, its memory was wiped: start over.
+        if (parseInt(nums[0], 10) - 1 < lastSeenId) { lastSeenId = 0; saveLastSeenId(); }
+        return;
+    }
+    if (line.startsWith("saved:") && nums && nums.length === 4) {
+        handleSaved(parseInt(nums[0], 10), parseFloat(nums[1]), parseFloat(nums[2]), parseInt(nums[3], 10));
+        return;
+    }
     if (!nums || nums.length < 3) {
         showSensorMessage(line);
         return;
@@ -126,6 +148,13 @@ const bleDecoder = new TextDecoder();
 
 function handleBluetoothPacket(view) {
     const marker = view.byteLength > 0 ? view.getUint8(0) : 0;
+    // 11 bytes: 5, then a saved impact: number, peak (tenths of a g),
+    // length (hundredths of a ms), seconds ago (4 bytes, -1 = unknown)
+    if (view.byteLength === 11 && marker === 5) {
+        handleSaved(view.getUint16(1, true), view.getInt16(3, true) / 10,
+            view.getInt16(5, true) / 100, view.getInt32(7, true));
+        return;
+    }
     if ((view.byteLength === 13 && (marker === 3 || marker === 4)) || (view.byteLength === 11 && marker === 2) ||
         (view.byteLength === 9 && marker === 1)) {
         const x = view.getInt16(1, true) / 100;
@@ -201,9 +230,81 @@ function checkImpactFinished() {
         if (!activeAlert || impact.level === "danger" || activeAlert.level !== "danger") {
             activeAlert = impact;
         }
+        notifyPhone(impact);
         renderLog();
         needsRedraw = true;
     }
+}
+
+// ---------- Impacts saved on the helmet ----------
+function markSeen(id) {
+    if (id > lastSeenId) { lastSeenId = id; saveLastSeenId(); }
+}
+
+// An impact the helmet saved. If we haven't seen it, it happened while the
+// page wasn't connected: add it to the log and show the alert.
+function handleSaved(id, peak, hitMs, secondsAgo) {
+    if (!(id > lastSeenId) || !(peak >= 0 && peak <= 700)) return;
+    markSeen(id);
+    if (connection && connection.type === "demo") return;
+    const impact = {
+        time: secondsAgo >= 0 ? Date.now() - secondsAgo * 1000 : null,
+        peak: Math.round(peak * 10) / 10,
+        level: peak >= DANGER_G ? "danger" : "warn",
+        hitMs,
+        missed: true,
+    };
+    impacts.push(impact);
+    impacts.sort((a, b) => (b.time ?? 0) - (a.time ?? 0));
+    saveImpacts();
+    if (!activeAlert || impact.level === "danger" || activeAlert.level !== "danger") {
+        activeAlert = impact;
+    }
+    notifyPhone(impact);
+    renderLog();
+    needsRedraw = true;
+}
+
+// ---------- Phone notifications ----------
+// Shows a notification when an impact is logged, so you see it even if you're
+// in another app. Phones pause the page when they're locked or the browser
+// is in the background, so this only works while the page is running.
+let swRegistration = null;
+if ("serviceWorker" in navigator) {
+    // Android Chrome needs a service worker (sw.js) to show notifications.
+    navigator.serviceWorker.register("sw.js").then((reg) => (swRegistration = reg)).catch(() => {});
+}
+
+// Asks for permission the first time you connect. Must run from a button tap.
+function askForNotifications() {
+    try {
+        if ("Notification" in window && Notification.permission === "default") {
+            Notification.requestPermission();
+        }
+    } catch { /* this browser doesn't support notifications */ }
+}
+
+function notifyPhone(impact) {
+    const title = impact.level === "danger" ? "snowPact: Stop skiing" : "snowPact: Hard impact";
+    const when = impact.time != null ? " at " + formatTime(impact.time) : "";
+    const body = `${impact.peak} g hit${lasting(impact)}${when}. ` +
+        (impact.level === "danger" ? "Get checked before you ski again." : "Take a break and watch for symptoms.");
+    try { if (navigator.vibrate) navigator.vibrate([400, 150, 400]); } catch {}
+    try {
+        if (!("Notification" in window) || Notification.permission !== "granted") return;
+        const options = { body, tag: "snowpact-impact", renotify: true, requireInteraction: true };
+        if (swRegistration) swRegistration.showNotification(title, options);
+        else new Notification(title, options);
+    } catch { /* notifications not available here */ }
+}
+
+function loadLastSeenId() {
+    try { return parseInt(localStorage.getItem("snowpact-last-id"), 10) || 0; }
+    catch { return 0; }
+}
+function saveLastSeenId() {
+    try { localStorage.setItem("snowpact-last-id", String(lastSeenId)); }
+    catch { /* storage not available */ }
 }
 
 // ---------- Status card ----------
@@ -219,14 +320,17 @@ function renderStatus() {
     el.btnDismiss.hidden = !activeAlert;
 
     if (activeAlert) {
-        const when = formatTime(activeAlert.time);
+        const when = activeAlert.time != null
+            ? "at " + formatTime(activeAlert.time)
+            : "before the helmet was last switched off";
+        const missed = activeAlert.missed ? " It was saved by the helmet while your phone wasn't connected." : "";
         if (activeAlert.level === "danger") {
             setStatus("danger", "Stop skiing",
-                `${activeAlert.peak} g hit${lasting(activeAlert)} at ${when}. High chance of concussion. ` +
+                `${activeAlert.peak} g hit${lasting(activeAlert)} ${when}.${missed} High chance of concussion. ` +
                 "Tell someone and get checked before you ski again.");
         } else {
             setStatus("warn", "Hard impact",
-                `${activeAlert.peak} g hit${lasting(activeAlert)} at ${when}. Could cause a concussion. ` +
+                `${activeAlert.peak} g hit${lasting(activeAlert)} ${when}.${missed} Could cause a concussion. ` +
                 "Take a break and watch for headache, dizziness or confusion.");
         }
         return;
@@ -367,6 +471,7 @@ function formatTime(ms) {
     return new Date(ms).toLocaleTimeString([], { hour: "numeric", minute: "2-digit", second: "2-digit" });
 }
 function formatDateTime(ms) {
+    if (ms == null) return "Earlier, time unknown";
     const d = new Date(ms);
     return d.toLocaleDateString([], { month: "short", day: "numeric" }) + ", " + formatTime(ms);
 }
@@ -387,6 +492,15 @@ async function connectUsb() {
             await pipeDone;
             try { await port.close(); } catch {}
         });
+
+        // Ask the helmet for impacts it saved while we weren't connected.
+        setTimeout(async () => {
+            try {
+                const writer = port.writable.getWriter();
+                await writer.write(new TextEncoder().encode("sync\n"));
+                writer.releaseLock();
+            } catch { /* older sketch, or already disconnected */ }
+        }, 500);
 
         (async () => {
             try {
@@ -429,6 +543,12 @@ async function connectBluetooth() {
             tx.removeEventListener("characteristicvaluechanged", onData);
             try { device.gatt.disconnect(); } catch {}
         });
+
+        // Ask the helmet for impacts it saved while we weren't connected.
+        try {
+            const rx = await service.getCharacteristic(BLE_RX_CHAR);
+            await rx.writeValue(new TextEncoder().encode("sync\n"));
+        } catch { /* older sketch without saved impacts */ }
     } catch (err) {
         if (err.name !== "NotFoundError") showError("Couldn't connect by Bluetooth: " + err.message);
         else el.connStatus.textContent = connection ? el.connStatus.textContent : "Not connected";
@@ -503,9 +623,9 @@ function setButtons() {
 }
 
 // ---------- Buttons ----------
-el.btnUsb.addEventListener("click", connectUsb);
-el.btnBle.addEventListener("click", connectBluetooth);
-el.btnDemo.addEventListener("click", connectDemo);
+el.btnUsb.addEventListener("click", () => { askForNotifications(); connectUsb(); });
+el.btnBle.addEventListener("click", () => { askForNotifications(); connectBluetooth(); });
+el.btnDemo.addEventListener("click", () => { askForNotifications(); connectDemo(); });
 el.btnDisconnect.addEventListener("click", () => disconnect());
 el.btnDismiss.addEventListener("click", () => { activeAlert = null; needsRedraw = true; });
 el.btnClear.addEventListener("click", () => {
