@@ -11,7 +11,7 @@ const IMPACT_END_MS = 150;  // an impact ends once force stays under WARN_G this
 const CHART_SECONDS = 10;   // how much history the chart shows
 const STALE_MS = 3000;      // warn if no data arrives for this long
 const BAUD_RATE = 115200;   // must match Serial.begin() in the Arduino code
-const APP_VERSION = "9";    // shown at the bottom of the page, so you can tell when Vercel has updated
+const APP_VERSION = "10";    // shown at the bottom of the page, so you can tell when Vercel has updated
 
 // Bluetooth: "Nordic UART" service, the same UUIDs used in snowpact_ble.ino
 const BLE_SERVICE = "6e400001-b5a3-f393-e0a9-e50e24dcca9e";
@@ -47,6 +47,9 @@ let impacts = loadImpacts();
 // The helmet numbers every impact it saves. This is the highest number this
 // page has already seen, so saved impacts aren't added twice.
 let lastSeenId = loadLastSeenId();
+// True once the helmet is sending its own record of hits. Then the helmet's
+// record is used for the log instead of the page detecting impacts itself.
+let helmetLogs = false;
 let needsRedraw = true;
 
 // ---------- Browser support ----------
@@ -100,6 +103,7 @@ function handleLine(line) {
         return;
     }
     if (line.startsWith("log:") && nums && nums.length === 1) {
+        helmetLogs = true;
         // If the helmet's count is lower than ours, its memory was wiped: start over.
         if (parseInt(nums[0], 10) - 1 < lastSeenId) { lastSeenId = 0; saveLastSeenId(); }
         return;
@@ -206,6 +210,8 @@ function checkImpactFinished() {
     if (currentImpact && performance.now() - currentImpact.lastAbove > IMPACT_END_MS) {
         const hit = currentImpact;
         currentImpact = null;
+        // The helmet keeps its own record and sends each hit, so don't log it twice.
+        if (helmetLogs) return;
         const peakRounded = Math.round(hit.peak * 10) / 10;
 
         // Too short to be a head impact (like tapping the sensor on a table): ignore it.
@@ -241,26 +247,32 @@ function markSeen(id) {
     if (id > lastSeenId) { lastSeenId = id; saveLastSeenId(); }
 }
 
-// An impact the helmet saved. If we haven't seen it, it happened while the
-// page wasn't connected: add it to the log and show the alert.
+// A hit the helmet saved: either one that just happened (0 seconds ago) or
+// one from while the page wasn't connected. Hits over WARN_G that last at
+// least MIN_HIT_MS are impacts and raise the alert. Smaller ones are logged
+// as minor hits.
 function handleSaved(id, peak, hitMs, secondsAgo) {
+    helmetLogs = true;
     if (!(id > lastSeenId) || !(peak >= 0 && peak <= 700)) return;
     markSeen(id);
     if (connection && connection.type === "demo") return;
-    const impact = {
+    const isImpact = peak >= WARN_G && !(hitMs !== null && hitMs < MIN_HIT_MS);
+    const hit = {
         time: secondsAgo >= 0 ? Date.now() - secondsAgo * 1000 : null,
         peak: Math.round(peak * 10) / 10,
-        level: peak >= DANGER_G ? "danger" : "warn",
+        level: !isImpact ? "minor" : peak >= DANGER_G ? "danger" : "warn",
         hitMs,
-        missed: true,
+        missed: secondsAgo !== 0,
     };
-    impacts.push(impact);
+    impacts.push(hit);
     impacts.sort((a, b) => (b.time ?? 0) - (a.time ?? 0));
     saveImpacts();
-    if (!activeAlert || impact.level === "danger" || activeAlert.level !== "danger") {
-        activeAlert = impact;
+    if (isImpact) {
+        if (!activeAlert || hit.level === "danger" || activeAlert.level !== "danger") {
+            activeAlert = hit;
+        }
+        notifyPhone(hit);
     }
-    notifyPhone(impact);
     renderLog();
     needsRedraw = true;
 }
@@ -359,7 +371,12 @@ function renderNumbers() {
     el.y.textContent = latest ? f(latest.y) : "--";
     el.z.textContent = latest ? f(latest.z) : "--";
     el.peak.textContent = latest ? f(sessionPeak) : "--";
-    el.count.textContent = impacts.length;
+    el.count.textContent = impactCount();
+}
+
+// Counts real impacts only, not minor hits.
+function impactCount() {
+    return impacts.filter((i) => i.level !== "minor").length;
 }
 
 // ---------- Chart ----------
@@ -443,12 +460,14 @@ function renderLog() {
     el.logBody.innerHTML = "";
     for (const imp of impacts) {
         const tr = document.createElement("tr");
-        const label = imp.level === "danger" ? "Severe impact" : "Hard impact";
+        const label = imp.level === "danger" ? "Severe impact" : imp.level === "warn" ? "Hard impact" : "Minor hit";
+        const shape = imp.level === "minor" ? "ok" : imp.level;
         tr.innerHTML = `<td>${formatDateTime(imp.time)}</td><td class="num">${imp.peak.toFixed(1)} g${imp.hitMs != null ? ", " + formatMs(imp.hitMs) : ""}</td>` +
-            `<td><svg class="row-shape"><use href="#shape-${imp.level}"/></svg>${label}</td>`;
+            `<td><svg class="row-shape"><use href="#shape-${shape}"/></svg>${label}</td>`;
+        if (imp.level === "minor") tr.style.color = "#5e6a78";
         el.logBody.appendChild(tr);
     }
-    el.count.textContent = impacts.length;
+    el.count.textContent = impactCount();
 }
 
 function loadImpacts() {
@@ -456,7 +475,7 @@ function loadImpacts() {
     catch { return []; }
 }
 function saveImpacts() {
-    try { localStorage.setItem("snowpact-impacts", JSON.stringify(impacts.filter((i) => !i.demo).slice(0, 200))); }
+    try { localStorage.setItem("snowpact-impacts", JSON.stringify(impacts.filter((i) => !i.demo).slice(0, 500))); }
     catch { /* storage not available, history just won't be saved */ }
 }
 
@@ -586,6 +605,7 @@ function startConnection(type, message, close) {
     latest = null;
     sessionPeak = 0;
     textBuffer = "";
+    helmetLogs = false;
     lastDataTime = performance.now();
     el.connStatus.textContent = message;
     el.lastMessage.hidden = true;
